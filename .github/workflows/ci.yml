@@ -153,3 +153,78 @@ jobs:
           docker exec service sh -c 'test ! -d /app/tests && test -z "$(find /app -name "*.pyc")"'
           docker rm -f service
           echo "Clean image, verified non-root process"
+
+  smoke_test:
+    runs-on: ubuntu-latest
+    timeout-minutes: 6
+    env:
+      NORMALIZER_URL: http://title-normalizer:5999
+      COMPOSE_PROJECT_NAME: uek-${{ github.run_id }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - run: docker compose up --build -d --wait tasks-api
+      - name: Require actual title normalization
+        run: |
+          docker compose ps
+          curl --retry 5 --retry-connrefused -fsS localhost:5000/health
+          curl -fsS localhost:5001/health
+          curl -fsS -H 'Content-Type: application/json' -d '{"title":"  buy   milk "}' localhost:5000/tasks \
+            | tee /tmp/task.json | jq -e '.normalized == true and .title == "Buy milk"'
+      - if: always()
+        run: docker compose down
+
+  scan_images:
+    needs: build_images
+    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        service: [tasks-api, title-normalizer]
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - run: docker build -t ${{ matrix.service }} services/${{ matrix.service }}
+      - uses: aquasecurity/trivy-action@ed142fd0673e97e23eac54620cfb913e5ce36c25 # v0.36.0
+        with:
+          image-ref: ${{ matrix.service }}
+          severity: CRITICAL,HIGH
+          ignore-unfixed: true
+          exit-code: "1"
+
+  checks_passed:
+    needs: [run_tests, build_images, scan_images]
+    if: always()
+    runs-on: ubuntu-latest
+    steps:
+      - name: Require all matrix jobs to succeed
+        env:
+          TESTS: ${{ needs.run_tests.result }}
+          BUILD: ${{ needs.build_images.result }}
+          SCAN: ${{ needs.scan_images.result }}
+        run: |
+          echo "tests=$TESTS build=$BUILD scan=$SCAN"
+          test "$TESTS/$BUILD/$SCAN" = success/success/success
+
+  publish_images:
+    needs: [checks_passed, smoke_test]
+    if: github.event_name == 'push' && github.ref == 'refs/heads/main'
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      packages: write
+    strategy:
+      matrix:
+        service: [tasks-api, title-normalizer] # ${{matrix.service}}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - run: |
+          echo "${{ secrets.GITHUB_TOKEN }}" |
+            docker login ghcr.io -u ${{ github.actor }} --password-stdin
+      - run: |
+          IMAGE="ghcr.io/${GITHUB_REPOSITORY_OWNER,,}/${{matrix.service}}"
+          IMAGE="$IMAGE:${{ github.sha }}"
+          SOURCE="https://github.com/${{ github.repository }}"
+          docker build \
+            --label "org.opencontainers.image.source=$SOURCE" \
+            -t "$IMAGE" services/${{matrix.service}}
+          docker push "$IMAGE"
+
