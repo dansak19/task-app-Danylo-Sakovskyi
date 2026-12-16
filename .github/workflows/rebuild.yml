@@ -1,0 +1,70 @@
+name: Docker DNS and pod reconstruction
+on:
+  push:
+    branches: [verify-rebuild]
+permissions:
+  contents: read
+jobs:
+  verify:
+    runs-on: ubuntu-latest
+    timeout-minutes: 18
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Docker DNS and pod reconstruction
+        shell: bash
+        run: |
+          set -euo pipefail
+          test "$GITHUB_ACTIONS" = true
+          export KUBECONFIG="$RUNNER_TEMP/uek-config"
+          export DOCKER_CONFIG="$RUNNER_TEMP/uek-docker"
+          mkdir -p "$DOCKER_CONFIG"
+          test ! -e "$KUBECONFIG"
+          name="uek-$GITHUB_RUN_ID"
+          trap 'kind delete cluster --name "$name"' EXIT
+          curl -fsSL --retry 3 https://github.com/kubernetes-sigs/kind/releases/download/v0.33.0/kind-linux-amd64 -o "$RUNNER_TEMP/kind"
+          echo "aee6151561422756b764a4ae28e7f44cda5af5a9eead3cc9985112b1de8d8e0d  $RUNNER_TEMP/kind" | sha256sum -c -
+          chmod +x "$RUNNER_TEMP/kind"
+          export PATH="$RUNNER_TEMP:$PATH"
+          kind create cluster --name "$name" --config kubernetes/kind-config.yaml --wait 4m
+          test "$(kubectl config current-context)" = "kind-$name"
+          kubectl get nodes
+          for svc in tasks-api title-normalizer; do
+            docker build -q -t "$svc:local" "services/$svc"
+            docker image save --platform linux/amd64 -o "$RUNNER_TEMP/$svc.tar" "$svc:local"
+            kind load image-archive --name "$name" "$RUNNER_TEMP/$svc.tar"
+          done
+          docker network create tasks-net
+          docker run --name title-normalizer --network tasks-net -d -p 127.0.0.1:5001:5001 title-normalizer:local
+          docker run --name tasks-api --network tasks-net -d -p 127.0.0.1:5000:5000 -e NORMALIZER_URL=http://title-normalizer:5001 tasks-api:local
+          sleep 4
+          curl -fsS localhost:5000/health
+          curl -fsS localhost:5001/health
+          curl -fsS localhost:5001/invoke -H 'Content-Type: application/json' -d '{"title":"  buy   MILK "}'
+          post() { curl -fsS localhost:5000/tasks -H 'Content-Type: application/json' -d '{"title":"  buy   MILK "}'; }
+          post | tee "$RUNNER_TEMP/normalized" | jq -e '.normalized and .title=="Buy MILK"'
+          cat "$RUNNER_TEMP/normalized"
+          docker rm -f title-normalizer
+          post | jq -e '.normalized == false'
+          docker rm -f tasks-api
+          docker network rm tasks-net
+          for stage in original recreated; do
+            if [[ "$stage" == recreated ]]; then
+              kind delete cluster --name "$name"
+              kind create cluster --name "$name" --config kubernetes/kind-config.yaml --wait 4m
+              test "$(kubectl config current-context)" = "kind-$name"
+              kubectl get pods
+              kind load image-archive --name "$name" "$RUNNER_TEMP/tasks-api.tar"
+            fi
+            kubectl apply -f kubernetes/tasks-api-pod.yaml
+            kubectl wait --for=condition=ready pod/tasks-api --timeout=90s
+            kubectl get pods
+            kubectl port-forward pod/tasks-api 8080:5000 &
+            pf=$!
+            sleep 3
+            curl -fsS localhost:8080/health
+            curl -fsS localhost:8080/tasks
+            kubectl logs tasks-api
+            kill "$pf"
+          done
