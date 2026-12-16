@@ -78,10 +78,14 @@ jobs:
           echo "merged=$merged" >> "$GITHUB_OUTPUT"
 
   deploy:
+    concurrency:
+      group: workshop-pages
+      cancel-in-progress: false
     needs: [run_tests, generate_api_docs, merged_change]
     if: github.ref == 'refs/heads/main' && needs.merged_change.outputs.merged == 'true'
     runs-on: ubuntu-latest
     permissions:
+      actions: read
       pages: write
       id-token: write
     environment:
@@ -126,6 +130,17 @@ jobs:
       - uses: actions/upload-pages-artifact@fc324d3547104276b827a68afc52ff2a11cc49c9 # v5.0.0
         with:
           path: _site
+      - name: Wait for the Pages artifact to appear in the run API
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          for attempt in {1..10}; do
+            count=$(gh api "repos/$GITHUB_REPOSITORY/actions/runs/$GITHUB_RUN_ID/artifacts?name=github-pages" --jq '.total_count')
+            if [ "$count" = 1 ]; then exit 0; fi
+            sleep 4
+          done
+          echo "Pages artifact did not become visible in time"
+          exit 1
       - id: deployment
         uses: actions/deploy-pages@368f82528645a54fb793d4d04e342629a3f51346 # v5.0.1
 
