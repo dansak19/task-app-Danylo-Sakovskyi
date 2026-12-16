@@ -1,0 +1,68 @@
+name: Isolated Terraform plans
+on:
+  push:
+    branches: [verify-drift]
+permissions:
+  contents: read
+jobs:
+  verify:
+    runs-on: ubuntu-latest
+    timeout-minutes: 18
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Isolated Terraform plans
+        shell: bash
+        run: |
+          set -euo pipefail
+          export DOCKER_CONFIG="$RUNNER_TEMP/uek-docker"
+          mkdir -p "$DOCKER_CONFIG"
+          for svc in tasks-api title-normalizer; do docker build -q -t "$svc:local" "services/$svc"; done
+          cd "$RUNNER_TEMP"
+          url=https://releases.hashicorp.com/terraform/1.17.2
+          zip=terraform_1.17.2_linux_amd64.zip
+          curl -fsSLO "$url/$zip"
+          curl -fsSL "$url/terraform_1.17.2_SHA256SUMS" | grep " $zip$" | sha256sum -c -
+          unzip -o "$zip" terraform
+          export PATH="$RUNNER_TEMP:$PATH"
+          cd "$GITHUB_WORKSPACE/terraform"
+          terraform init -no-color
+          echo LOCK_BEGIN
+          cat .terraform.lock.hcl
+          echo LOCK_END
+          terraform validate
+          cp main.tf "$RUNNER_TEMP/original"
+          restore() { cp "$RUNNER_TEMP/original" main.tf; }
+          trap 'restore; terraform destroy -no-color -auto-approve' EXIT
+          terraform apply -auto-approve -no-color
+          terraform state list
+          post() {
+            curl -fsS --retry 5 --retry-connrefused -H 'Content-Type: application/json' -d '{"title":"  buy   milk "}' "localhost:$1/tasks" | tee "$RUNNER_TEMP/result"
+            jq -e ".normalized == $2" "$RUNNER_TEMP/result"
+          }
+          post 8100 true
+          post 8200 true
+          docker ps --filter name=tasks-
+          docker stop tasks-dev-normalizer
+          docker rm -f tasks-staging-api
+          post 8100 false
+          plan() {
+            echo "EXPERIMENT $1"
+            terraform plan -no-color -out="$RUNNER_TEMP/$1.plan"
+            terraform show -json "$RUNNER_TEMP/$1.plan" | jq -c '[.resource_changes[] | select(.change.actions!=["no-op"]) | {address,actions:.change.actions}]'
+          }
+          plan drift
+          terraform apply -no-color "$RUNNER_TEMP/drift.plan"
+          post 8100 true
+          post 8200 true
+          sed -i '/^resource "docker_container" "api"/a\  restart = each.key == "dev" ? "unless-stopped" : "no"' main.tf
+          plan restart
+          restore
+          sed -i '/^  env /s/= \(.*\)$/= concat(\1, each.key == "dev" ? ["LOG_LEVEL=debug"] : [])/' main.tf
+          plan environment
+          restore
+          sed -i 's/dev     = 8100/dev     = 8101/' main.tf
+          plan port
+          restore
+          terraform plan -no-color -detailed-exitcode
