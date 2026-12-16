@@ -3,6 +3,7 @@ on:
   push:
     branches: [main]
   pull_request:
+    types: [opened, synchronize, reopened, closed]
     branches: [main]
 permissions:
   contents: read
@@ -35,3 +36,74 @@ jobs:
           name: ${{ matrix.service }}-bandit-report
           path: ${{ matrix.service }}-bandit-report.html
           if-no-files-found: error
+
+  generate_api_docs:
+    runs-on: ubuntu-latest
+    strategy:
+      matrix:
+        service: [tasks-api, title-normalizer] # ${{matrix.service}}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+        with:
+          python-version: "3.12"
+      - run: pip install -r services/${{matrix.service}}/requirements.txt
+      - run: pip install pdoc
+      - run: pdoc app -o apidocs
+        working-directory: services/${{matrix.service}}
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: ${{matrix.service}}-api-docs
+          path: services/${{matrix.service}}/apidocs
+
+  deploy:
+    needs: [run_tests, generate_api_docs]
+    if: github.event_name == 'pull_request' && github.event.action == 'closed' && github.event.pull_request.merged == true && github.ref == 'refs/heads/main'
+    runs-on: ubuntu-latest
+    permissions:
+      pages: write
+      id-token: write
+    environment:
+      name: github-pages
+      url: ${{ steps.deployment.outputs.page_url }}
+    steps:
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: tasks-api-bandit-report
+          path: _site
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: title-normalizer-bandit-report
+          path: _site
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: tasks-api-api-docs
+          path: _site/tasks-api-apidocs
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: title-normalizer-api-docs
+          path: _site/title-normalizer-apidocs
+      - run: |
+          cat > _site/index.html <<'EOF'
+          <!doctype html><html lang="en"><meta charset="utf-8">
+          <title>Danylo | Tasks app</title>
+          <style>body{font:18px system-ui;max-width:48rem;margin:10vh auto;padding:1rem;color:#15304a}a{color:#006958}h2{margin-top:2em}</style>
+          <h1>Bandit reports, Danylo</h1>
+          <p><a href="tasks-api-bandit-report.html">tasks-api</a></p>
+          <p><a href="title-normalizer-bandit-report.html">title-normalizer</a></p>
+          <h2>Flask API documentation</h2>
+          <p><a href="tasks-api-apidocs/index.html">tasks-api</a></p>
+          <p><a href="title-normalizer-apidocs/index.html">title-normalizer</a></p>
+          EOF
+      - name: Inspect downloaded reports and generated documentation
+        run: |
+          for service in tasks-api title-normalizer; do
+            grep -i -m1 '<title>' _site/$service-bandit-report.html
+            grep -m1 'B101' _site/$service-bandit-report.html | cut -c1-160
+            test -s _site/$service-apidocs/index.html
+          done
+      - uses: actions/upload-pages-artifact@fc324d3547104276b827a68afc52ff2a11cc49c9 # v5.0.0
+        with:
+          path: _site
+      - id: deployment
+        uses: actions/deploy-pages@368f82528645a54fb793d4d04e342629a3f51346 # v5.0.1
