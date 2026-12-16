@@ -3,10 +3,12 @@ on:
   push:
     branches: [main]
   pull_request:
-    types: [opened, synchronize, reopened, closed]
+    types: [opened, synchronize, reopened]
     branches: [main]
 permissions:
   contents: read
+env:
+  DOCKER_CONFIG: /tmp/uek-docker
 jobs:
   run_tests:
     runs-on: ubuntu-latest
@@ -56,9 +58,28 @@ jobs:
           name: ${{matrix.service}}-api-docs
           path: services/${{matrix.service}}/apidocs
 
+  merged_change:
+    if: github.event_name == 'push' && github.ref == 'refs/heads/main'
+    runs-on: ubuntu-latest
+    permissions:
+      pull-requests: read
+      contents: read
+    outputs:
+      merged: ${{ steps.lookup.outputs.merged }}
+    steps:
+      - id: lookup
+        name: Match the main commit to a merged pull request
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          gh api "repos/$GITHUB_REPOSITORY/commits/$GITHUB_SHA/pulls" > "$RUNNER_TEMP/pulls.json"
+          merged=$(jq --arg sha "$GITHUB_SHA" 'any(.[]; .merged_at != null and .base.ref == "main" and .merge_commit_sha == $sha)' "$RUNNER_TEMP/pulls.json")
+          echo "push main $GITHUB_SHA merged=$merged"
+          echo "merged=$merged" >> "$GITHUB_OUTPUT"
+
   deploy:
-    needs: [run_tests, generate_api_docs]
-    if: github.event_name == 'pull_request' && github.event.action == 'closed' && github.event.pull_request.merged == true && github.ref == 'refs/heads/main'
+    needs: [run_tests, generate_api_docs, merged_change]
+    if: github.ref == 'refs/heads/main' && needs.merged_change.outputs.merged == 'true'
     runs-on: ubuntu-latest
     permissions:
       pages: write
@@ -119,6 +140,7 @@ jobs:
       - name: Compare build contexts and verify runtime identity
         working-directory: services/${{ matrix.service }}
         run: |
+          mkdir -p "$DOCKER_CONFIG"
           python -m compileall -q .
           mv .dockerignore "$RUNNER_TEMP/ignore"
           docker build -q -t before .
