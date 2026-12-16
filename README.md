@@ -56,3 +56,5 @@ Run in each service folder:
 ```bash
 pytest
 ```
+
+CI checks both services before images can be published.
