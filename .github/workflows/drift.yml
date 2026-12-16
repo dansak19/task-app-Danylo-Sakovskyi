@@ -38,7 +38,8 @@ jobs:
           terraform apply -auto-approve -no-color
           terraform state list
           post() {
-            curl -fsS --retry 5 --retry-connrefused -H 'Content-Type: application/json' -d '{"title":"  buy   milk "}' "localhost:$1/tasks" | tee "$RUNNER_TEMP/result"
+            sleep 3
+            curl -fsS --retry 5 --retry-all-errors -H 'Content-Type: application/json' -d '{"title":"  buy   milk "}' "localhost:$1/tasks" | tee "$RUNNER_TEMP/result"
             jq -e ".normalized == $2" "$RUNNER_TEMP/result"
           }
           post 8100 true
