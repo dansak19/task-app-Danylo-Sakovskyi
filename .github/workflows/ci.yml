@@ -158,7 +158,6 @@ jobs:
     runs-on: ubuntu-latest
     timeout-minutes: 6
     env:
-      NORMALIZER_URL: http://title-normalizer:5999
       COMPOSE_PROJECT_NAME: uek-${{ github.run_id }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
