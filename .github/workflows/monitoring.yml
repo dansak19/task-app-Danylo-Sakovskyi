@@ -1,0 +1,59 @@
+name: Verify Grafana and Prometheus
+on:
+  push:
+    branches: [monitoring]
+permissions:
+  contents: read
+jobs:
+  verify:
+    runs-on: ubuntu-latest
+    timeout-minutes: 18
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Verify Grafana and Prometheus
+        shell: bash
+        run: |
+          set -euo pipefail
+          export DOCKER_CONFIG="$RUNNER_TEMP/uek-docker" LAB_VIEWER=true COMPOSE_PROJECT_NAME=uek-monitor
+          mkdir -p "$DOCKER_CONFIG"
+          trap 'docker compose down -v' EXIT
+          docker compose up -d --build --wait
+          docker compose restart prometheus
+          curl -fsS --retry 6 --retry-all-errors localhost:5000/health
+          curl -fsS localhost:5000/metrics | grep '^http_requests_total{'
+          for n in {1..70}; do
+            curl -fsS localhost:5000/{tasks,health} >/dev/null
+            test "$(curl -s -o /dev/null -w '%{http_code}' -X POST -H 'Content-Type: application/json' -d '{}' localhost:5000/tasks)" = 400
+            if (( n % 10 == 0 )); then
+              curl -fsS localhost:9090/api/v1/rules | jq -r '.data.groups[].rules[]|[.name,.state,.health]'
+            fi
+            sleep 1
+          done
+          curl -fsS localhost:9090/api/v1/targets | jq -e '.data.activeTargets[].health=="up"'
+          curl -fsS localhost:9090/api/v1/alerts | jq -e '.data.alerts[]|select(.labels.alertname=="TasksErrors" and .state=="firing")'
+          curl -fsSG localhost:9090/api/v1/query --data-urlencode 'query=sum by (endpoint) (rate(http_requests_total[1m]))' | jq -e '.data.result | select(length>=2)'
+          curl -fsS localhost:3000/api/dashboards/uid/uek-tasks | jq '.dashboard.panels[].title'
+          python -m pip install -q playwright
+          python - <<'PY'
+          from playwright.sync_api import sync_playwright
+          with sync_playwright() as p:
+              browser=p.chromium.launch(channel="chrome")
+              page=browser.new_page(viewport={"width":1500,"height":960})
+              page.goto("http://localhost:3000/d/uek-tasks/tasks?orgId=1&kiosk&from=now-5m&to=now")
+              page.get_by_text("Requests per second by endpoint",exact=True).first.wait_for(timeout=45000)
+              page.wait_for_timeout(5000)
+              print(page.locator("body").inner_text()[:1000])
+              page.screenshot(path="grafana.png")
+              page.goto("http://localhost:9090/alerts")
+              page.get_by_text("TasksErrors",exact=False).first.wait_for(timeout=15000)
+              page.screenshot(path="alerts.png")
+              browser.close()
+          PY
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        if: always()
+        with:
+          name: monitoring-evidence
+          path: "*.png"
+          if-no-files-found: error
