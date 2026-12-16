@@ -51,7 +51,10 @@ jobs:
           cat "$pod"
           kubectl get pod tasks-api -o json | jq '{addedMetadata:(.metadata|keys),node:.spec.nodeName,serviceAccount:.spec.serviceAccountName,dnsPolicy:.spec.dnsPolicy,restartPolicy:.spec.restartPolicy,status:.status.phase}'
           sed 's/tasks-api:local/tasks-api:uek-missing/' "$pod" | kubectl apply -f -
-          sleep 14
+          for n in {1..18}; do
+            if kubectl describe pod tasks-api | grep -q 'Failed.*uek-missing'; then break; fi
+            sleep 5
+          done
           kubectl get pods
           kubectl describe pod tasks-api | tail -15 | tee "$RUNNER_TEMP/bad-tag"
           grep 'Failed.*uek-missing' "$RUNNER_TEMP/bad-tag"
@@ -103,14 +106,14 @@ jobs:
               sed 's/name: tasks-api-token/name: uek-missing-secret/' "$deployment" | kubectl apply -f -
               pattern='secret .*uek-missing-secret.*not found'
             fi
-            sleep 26
+            sleep 35
             kubectl get pods
             pod=$(kubectl get pod -l app=tasks-api --sort-by=.metadata.creationTimestamp -o name | tail -1)
             kubectl describe "$pod" | tail -18 | tee "$RUNNER_TEMP/$test_case"
             grep -Ei "$pattern" "$RUNNER_TEMP/$test_case"
             kubectl apply -f "$deployment"
             ready
-            kubectl wait --for=condition=ready pods -l app=tasks-api --timeout=90s
+            kubectl get pods -l app=tasks-api -o json | jq -e '[.items[] | select(.metadata.deletionTimestamp==null and .status.containerStatuses[0].ready)] | length==3'
           done
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
