@@ -107,3 +107,27 @@ jobs:
           path: _site
       - id: deployment
         uses: actions/deploy-pages@368f82528645a54fb793d4d04e342629a3f51346 # v5.0.1
+
+  build_images:
+    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        service: [tasks-api, title-normalizer]
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - name: Compare build contexts and verify runtime identity
+        working-directory: services/${{ matrix.service }}
+        run: |
+          python -m compileall -q .
+          mv .dockerignore "$RUNNER_TEMP/ignore"
+          docker build -q -t before .
+          mv "$RUNNER_TEMP/ignore" .dockerignore
+          docker run --rm before sh -c 'test -d /app/tests && find /app -name "*.pyc"'
+          docker build -t ${{ matrix.service }} .
+          docker run -d --name service ${{ matrix.service }}
+          docker exec service id
+          test "$(docker exec service id -u)" -ne 0
+          docker exec service sh -c 'test ! -d /app/tests && test -z "$(find /app -name "*.pyc")"'
+          docker rm -f service
+          echo "Clean image, verified non-root process"
